@@ -16,78 +16,114 @@ class RateLimiterTest extends BearFramework\AddonTests\PHPUnitTestCase
     /**
      * 
      */
-    public function testDefaultRateLimit()
+    public function testDefaults()
     {
         $app = $this->getApp();
 
-        $loggerData = null;
-        $app->rateLimiter->setLogger(function (string $action, string $key, string $limit) use (&$loggerData): void {
-            $loggerData = [$action, $key, $limit];
+        $limitReachedData = null;
+        $app->rateLimiter->setLimitReachedHandler(function (string $action, string $limit) use (&$limitReachedData): void {
+            $limitReachedData = [$action, $limit];
         });
 
         $app->rateLimiter->reset();
 
         $action = 'action1';
-        $key = 'test1';
         $limit1 = '3/m';
         $limit2 = '4/h';
 
         // OK
-        $this->assertTrue($app->rateLimiter->log($action, $key, [$limit1, $limit2]));
-        $this->assertNull($loggerData);
+        $this->assertTrue($app->rateLimiter->attempt($action, [$limit1, $limit2]));
+        $this->assertNull($limitReachedData);
 
         // OK
-        $this->assertTrue($app->rateLimiter->log($action, $key, [$limit1, $limit2]));
-        $this->assertNull($loggerData);
+        $this->assertTrue($app->rateLimiter->attempt($action, [$limit1, $limit2]));
+        $this->assertNull($limitReachedData);
 
-        // OK + Logger for 3/m
-        $this->assertTrue($app->rateLimiter->log($action, $key, [$limit1, $limit2]));
-        $this->assertTrue($loggerData[0] === $action);
-        $this->assertTrue($loggerData[1] === $key);
-        $this->assertTrue($loggerData[2] === $limit1);
-        $loggerData = null;
+        // OK + Limit reached for 3/m
+        $this->assertTrue($app->rateLimiter->attempt($action, [$limit1, $limit2]));
+        $this->assertTrue($limitReachedData[0] === $action);
+        $this->assertTrue($limitReachedData[1] === $limit1);
+        $limitReachedData = null;
 
         // FAIL because of 3/m
-        $this->assertFalse($app->rateLimiter->log($action, $key, [$limit1, $limit2]));
-        $this->assertNull($loggerData);
+        $this->assertFalse($app->rateLimiter->attempt($action, [$limit1, $limit2]));
+        $this->assertNull($limitReachedData);
 
         // Wait
         sleep(61);
 
-        // OK + Logger for 4/h
-        $this->assertTrue($app->rateLimiter->log($action, $key, [$limit1, $limit2]));
-        $this->assertTrue($loggerData[0] === $action);
-        $this->assertTrue($loggerData[1] === $key);
-        $this->assertTrue($loggerData[2] === $limit2);
-        $loggerData = null;
+        // OK + Limit reached for 4/h
+        $this->assertTrue($app->rateLimiter->attempt($action, [$limit1, $limit2]));
+        $this->assertTrue($limitReachedData[0] === $action);
+        $this->assertTrue($limitReachedData[1] === $limit2);
+        $limitReachedData = null;
 
         // FAIL because of 4/h
-        $this->assertFalse($app->rateLimiter->log($action, $key, [$limit1, $limit2]));
-        $this->assertNull($loggerData);
+        $this->assertFalse($app->rateLimiter->attempt($action, [$limit1, $limit2]));
+        $this->assertNull($limitReachedData);
+
+        // Test others
+        $this->assertTrue($app->rateLimiter->attempt('other1', ['2/d', '2/3d']));
+        $this->assertTrue($app->rateLimiter->attempt('other2', ['2/day']));
+        $this->assertTrue($app->rateLimiter->attempt('other3', ['2/week']));
+        $this->assertTrue($app->rateLimiter->attempt('other4', ['2/month']));
     }
 
     /**
      * 
      * @return void
      */
-    public function testCustomRateLimit()
+    public function testAttemptByIP()
     {
-
         $app = $this->getApp();
 
-        $loggerData = null;
-        $app->rateLimiter->setLogger(function (string $action, string $key, string $limit) use (&$loggerData): void {
-            $loggerData = [$action, $key, $limit];
+        $limitReachedData = null;
+        $app->rateLimiter->setLimitReachedHandler(function (string $action, string $limit) use (&$limitReachedData): void {
+            $limitReachedData = [$action, $limit];
         });
 
         $app->rateLimiter->reset();
 
-        $action = 'action2';
-        $key = 'test1';
-        $limit1 = '1/m';
-        $limit2 = '2/2m';
+        $app->request->client->ip = '155.155.155.155';
+        $this->assertTrue($app->rateLimiter->attemptByIP('action1', ['1/m', '1/d']));
+    }
 
-        // OK
-        $this->assertTrue($app->rateLimiter->log($action, $key, [$limit1, $limit2, '1/d', '1/3d']));
+    /**
+     * 
+     * @return void
+     */
+    public function testAttemptConcurrent()
+    {
+        $app = $this->getApp();
+
+        $limitReachedData = null;
+        $app->rateLimiter->setLimitReachedHandler(function (string $action, string $limit) use (&$limitReachedData): void {
+            $limitReachedData = [$action, $limit];
+        });
+
+        $app->rateLimiter->reset();
+
+        $this->assertTrue($app->rateLimiter->attemptConcurrent('action1', 2));
+        $app->rateLimiter->releaseConcurrent('action1');
+        $this->assertTrue($app->rateLimiter->attemptConcurrent('action1', 2));
+        $app->rateLimiter->releaseConcurrent('action1');
+        $this->assertTrue($app->rateLimiter->attemptConcurrent('action1', 2));
+        $this->assertTrue($app->rateLimiter->attemptConcurrent('action1', 2));
+        $this->assertTrue($limitReachedData[0] === 'action1');
+        $this->assertTrue($limitReachedData[1] === '2/c');
+        $limitReachedData = null;
+        $this->assertFalse($app->rateLimiter->attemptConcurrent('action1', 2));
+        $this->assertFalse($app->rateLimiter->attemptConcurrent('action1', 2));
+
+        $this->assertTrue($app->rateLimiter->attemptConcurrent('action2', 2, 3));
+        $this->assertTrue($app->rateLimiter->attemptConcurrent('action2', 2, 3));
+        sleep(5);
+        $this->assertTrue($app->rateLimiter->attemptConcurrent('action2', 2, 3));
+        $this->assertTrue($app->rateLimiter->attemptConcurrent('action2', 2, 3));
+        $this->assertFalse($app->rateLimiter->attemptConcurrent('action2', 2, 3));
+
+        $this->assertTrue($app->rateLimiter->attemptConcurrent('action3', 1, 10));
+        sleep(2);
+        $this->assertFalse($app->rateLimiter->attemptConcurrent('action3', 1, 10));
     }
 }
